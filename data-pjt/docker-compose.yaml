@@ -1,0 +1,466 @@
+x-airflow-common:
+  &airflow-common
+  build:
+    context: ./docker/airflow
+    dockerfile: ./Dockerfile.airflow
+  environment:
+    &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://airflow:airflow@postgres/airflow
+    AIRFLOW__CELERY__BROKER_URL: redis://:@redis:6379/0
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Seoul
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+    AIRFLOW_UID: 50000
+
+    # Hadoop 관련 환경 변수 추가
+    HADOOP_CONF_DIR: /opt/hadoop/conf
+    HADOOP_HOME: /opt/hadoop
+    # 이메일 발송용 환경변수 (기능 추가 시 활성화)
+    # AIRFLOW__SMTP__SMTP_HOST: 'smtp.gmail.com'
+    # AIRFLOW__SMTP__SMTP_USER: 'your_email@gmail.com'
+    # AIRFLOW__SMTP__SMTP_PASSWORD: 'your_app_password'
+    # AIRFLOW__SMTP__SMTP_PORT: 587
+    # AIRFLOW__SMTP__SMTP_MAIL_FROM: 'your_email@gmail.com'
+
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/config:/opt/airflow/config
+    - ./airflow/plugins:/opt/airflow/plugins
+    - ./airflow/logs:/opt/airflow/logs
+    - ./archive:/opt/airflow/data
+    - .env:/app/.env
+    - /var/run/docker.sock:/var/run/docker.sock
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    &airflow-common-depends-on
+    redis:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+  networks:
+    - airflow
+
+services:
+  postgres:
+    build:
+      context: ./docker/postgres
+      dockerfile: Dockerfile
+    container_name: postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+    networks:
+      - airflow
+
+  redis:
+    image: redis:7.2-bookworm
+    expose:
+      - 6379
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 30s
+      retries: 50
+      start_period: 30s
+    restart: always
+    networks:
+      - airflow
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-worker:
+    <<: *airflow-common
+    command: celery worker
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - 'celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}" || celery --app airflow.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}"'
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        if [[ -z "${AIRFLOW_UID}" ]]; then
+          echo "WARNING: AIRFLOW_UID not set!"
+        fi
+        mkdir -p /sources/logs /sources/dags /sources/plugins
+        chown -R "${AIRFLOW_UID}:0" /sources/{logs,dags,plugins}
+        exec /entrypoint airflow version
+        exec /entrypoint airflow db upgrade && \
+        airflow users create --username airflow --password airflow --firstname Air --lastname Flow --role Admin --email admin@example.com
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+      _PIP_ADDITIONAL_REQUIREMENTS: ''
+    user: "0:0"
+    volumes:
+      - ./airflow:/sources
+
+  airflow-cli:
+    <<: *airflow-common
+    profiles:
+      - debug
+    environment:
+      <<: *airflow-common-env
+      CONNECTION_CHECK_MAX_COUNT: "0"
+    command:
+      - bash
+      - -c
+      - airflow
+
+  flower:
+    <<: *airflow-common
+    command: celery flower
+    profiles:
+      - flower
+    ports:
+      - "5555:5555"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:5555/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  spark-master:
+    <<: *airflow-common
+    build:
+      context: .
+      dockerfile: ./docker/spark/Dockerfile.spark
+    container_name: spark-master
+    environment:
+      - SPARK_MODE=master
+      - SPARK_MASTER_HOST=spark-master
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_JAVA_OPTS=-Xmx2g
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+      - HADOOP_CONF_DIR=/opt/hadoop/etc/hadoop
+    ports:
+      - "8083:8080"
+      - "7077:7077"
+    networks:
+      - airflow
+    volumes:
+      - ./airflow:/opt/airflow
+      - ./archive:/opt/airflow/data
+      - ./docker/hadoop:/opt/hadoop/etc/hadoop
+
+  spark-worker:
+    <<: *airflow-common
+    build:
+      context: .
+      dockerfile: ./docker/spark/Dockerfile.spark
+    container_name: spark-worker
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_JAVA_OPTS=-Xmx2g
+      - SPARK_CONF_DIR=/opt/hadoop/etc/hadoop
+    depends_on:
+      - spark-master
+    ports:
+      - "8084:8081"
+    networks:
+      - airflow
+    volumes:
+      - ./airflow/dags/scripts:/opt/airflow/dags/scripts
+      - ./archive:/opt/airflow/data
+      - ./docker/hadoop:/opt/hadoop/etc/hadoop
+
+
+  es01:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.1
+    container_name: es01
+    environment:
+      - node.name=es01
+      - cluster.name=elastic-docker-cluster
+      - discovery.seed_hosts=es01
+      - cluster.initial_master_nodes=es01
+      - node.roles=master,data,ingest
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - xpack.security.enabled=false
+      - network.host=0.0.0.0
+    command: >
+      sh -c "
+      if [ ! -d /usr/share/elasticsearch/plugins/analysis-nori ]; then
+        elasticsearch-plugin install analysis-nori --batch;
+      fi &&
+      exec /usr/local/bin/docker-entrypoint.sh elasticsearch"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    ports:
+      - 9200:9200
+    networks:
+      - airflow
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.17.1
+    container_name: kibana
+    depends_on:
+      es01:
+        condition: service_healthy
+    environment:
+      - SERVER_NAME=kibana
+      - ELASTICSEARCH_HOSTS=http://es01:9200  # elasticsearch 서비스에 연결
+      - TELEMETRY_ENABLED=false
+    ports:
+      - 5601:5601
+    networks:
+      - airflow
+
+  # hadoop
+  # Hadoop 서비스 추가
+  namenode:
+    image: apache/hadoop:3
+    hostname: namenode
+    container_name: namenode
+    command: >
+      sh -c "
+      chmod +x /opt/entrypoint.sh &&
+      /opt/entrypoint.sh
+      "
+    ports:
+      - 9870:9870
+      - 8020:8020
+    env_file:
+      - ./docker/hadoop/.config
+    volumes:
+      - ./docker/hadoop/entrypoint.sh:/opt/entrypoint.sh
+      # Removed unnecessary volume mount for clarity
+      - hadoop_namenode:/tmp/hadoop-root/dfs/name
+    user: "root"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:9870" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - airflow
+
+  datanode:
+    image: apache/hadoop:3
+    container_name: datanode
+    command: >
+      sh -c "
+      mkdir -p /tmp/hadoop-root/dfs/data &&
+      chown hadoop:hadoop /tmp/hadoop-root/dfs/data &&
+      chmod 755 /tmp/hadoop-root/dfs/data &&
+      hdfs datanode
+      "
+    env_file:
+      - ./docker/hadoop/.config
+    volumes:
+      - hadoop_datanode:/tmp/hadoop-root/dfs/data  # 경로 수정
+    user: "root"
+    depends_on:
+      namenode:
+        condition: service_healthy
+    networks:
+      - airflow
+
+  resourcemanager:
+    image: apache/hadoop:3
+    hostname: resourcemanager
+    container_name: resourcemanager
+    command: ["yarn", "resourcemanager"]
+    ports:
+      - 8088:8088
+    env_file:
+      - ./docker/hadoop/.config
+    depends_on:
+      namenode:
+        condition: service_healthy
+    networks:
+      - airflow
+
+  nodemanager:
+    image: apache/hadoop:3
+    container_name: nodemanager
+    command: ["yarn", "nodemanager"]
+    env_file:
+      - ./docker/hadoop/.config
+    depends_on:
+      resourcemanager:
+        condition: service_started
+      datanode:
+        condition: service_started
+    networks:
+      - airflow
+
+  #Kafka
+  kafka:
+    image: bitnami/kafka:latest
+    container_name: kafka
+    user: root
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    ports:
+      - "9092:9092"  # 내부 통신용
+      - "9093:9093"  # 컨트롤러 통신용
+      - "9094:9094"  # 외부 접속용
+    volumes:
+      - kafka-data:/bitnami/kafka
+    networks:
+      - airflow
+
+  jobmanager:
+    build:
+      context: ./docker/flink
+      dockerfile: Dockerfile.flink
+    container_name: jobmanager
+    ports:
+      - "8081:8081"
+    depends_on:
+      - kafka
+      - namenode
+      - datanode
+    environment:
+      - JOB_MANAGER_RPC_ADDRESS=jobmanager
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        rest.bind-address: 0.0.0.0
+        taskmanager.numberOfTaskSlots: 2
+        parallelism.default: 1
+    command: jobmanager
+    env_file:
+      - .env
+    volumes:
+      - ./airflow/dags/scripts/news_collector:/opt/news_collector
+    networks:
+      - airflow
+
+  taskmanager:
+    build:
+      context: ./docker/flink
+      dockerfile: Dockerfile.flink
+    container_name: taskmanager
+    depends_on:
+      - jobmanager
+    environment:
+      - JOB_MANAGER_RPC_ADDRESS=jobmanager
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 2
+        parallelism.default: 1
+    command: taskmanager
+    env_file:
+      - .env
+    volumes:
+      - ./airflow/dags/scripts/news_collector:/opt/news_collector
+    networks:
+      - airflow
+
+volumes:
+  postgres-db-volume:
+  es_data:
+  hadoop_namenode:
+  hadoop_datanode:
+  kafka-data:
+
+networks:
+  airflow:
+    driver: bridge
