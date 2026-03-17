@@ -45,7 +45,7 @@ Spark (일일 배치 리포트)                 Django REST API → Vue 3 SPA
 | 역할 | 담당 |
 |------|------|
 | Backend, Data Engineer | 양지웅 |
-| Frontend | 팀원 |
+| Frontend, Data Engineer  | 팀원 |
 
 ## 기간
 
